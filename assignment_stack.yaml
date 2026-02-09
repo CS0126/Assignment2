@@ -1,0 +1,270 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Assignment - Secure 3-Tier Architecture (Sandbox Safe Version)
+
+Parameters:
+  DBPassword:
+    Type: String
+    Default: "SecurePassword123"
+    NoEcho: true
+
+  LatestAL2023AMI:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64'
+
+Resources:   
+  # --- Network ---
+  MyVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: MyProjectVPC}]
+
+  MyIGW:
+    Type: AWS::EC2::InternetGateway
+  
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref MyVPC
+      InternetGatewayId: !Ref MyIGW
+
+  PubSub1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: us-east-1a
+      MapPublicIpOnLaunch: true
+
+  PubSub2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: us-east-1b
+      MapPublicIpOnLaunch: true
+
+  PrivDBSub1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.5.0/24
+      AvailabilityZone: us-east-1a
+
+  PrivDBSub2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MyVPC
+      CidrBlock: 10.0.6.0/24
+      AvailabilityZone: us-east-1b
+
+  PublicRouteTable:
+      Type: AWS::EC2::RouteTable
+      Properties:
+        VpcId: !Ref MyVPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref MyIGW
+
+  PubSub1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PubSub1
+      RouteTableId: !Ref PublicRouteTable
+
+  PubSub2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PubSub2
+      RouteTableId: !Ref PublicRouteTable
+
+  # --- Security Groups ---
+  ALBSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB SG
+      VpcId: !Ref MyVPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+
+  AppSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: App SG
+      VpcId: !Ref MyVPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref ALBSG}
+
+  DBSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS SG
+      VpcId: !Ref MyVPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref AppSG}
+
+  # --- RDS & S3 ---
+  MySecureBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+
+  MyDBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for RDS
+      SubnetIds: [!Ref PrivDBSub1, !Ref PrivDBSub2]
+
+  MyRDSInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceClass: db.t3.micro
+      Engine: mariadb
+      EngineVersion: "10.11"
+      MasterUsername: admin
+      MasterUserPassword: !Ref DBPassword
+      AllocatedStorage: '20'
+      StorageEncrypted: false 
+      MultiAZ: false         
+      VPCSecurityGroups: [!Ref DBSG]
+      DBSubnetGroupName: !Ref MyDBSubnetGroup
+      PubliclyAccessible: false
+      DBName: mydb
+      BackupRetentionPeriod: 7 # auto save 7 day snapshot
+
+  # --- App Server ---
+  MyAppServer:
+    Type: AWS::EC2::Instance
+    DependsOn: MyRDSInstance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAL2023AMI
+      SubnetId: !Ref PubSub1 # due to we need to download nodejs and git, and without permission,high cost to enable NAT gateway, so I run on EC2 in subnets protected by AppSG.
+      SecurityGroupIds: [!Ref AppSG]
+      IamInstanceProfile: LabInstanceProfile
+      UserData: 
+        Fn::Base64: !Sub 
+          - |
+            #!/bin/bash
+
+            fallocate -l 4G /swapfile
+            chmod 600 /swapfile
+            mkswap /swapfile
+            swapon /swapfile
+            echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+            dnf update -y
+            curl -sL https://rpm.nodesource.com/setup_20.x | bash -
+            dnf install -y httpd nodejs git
+            systemctl start httpd
+            systemctl enable httpd
+
+            # to fix the 404 and api issue
+            cat <<EOF > /etc/httpd/conf.d/api_proxy.conf
+            <VirtualHost *:80>
+                DocumentRoot "/var/www/html"
+                ProxyPreserveHost On
+                ProxyPass /api http://127.0.0.1:3000
+                ProxyPassReverse /api http://127.0.0.1:3000
+                <Directory "/var/www/html">
+                    AllowOverride All
+                    Require all granted
+                    FallbackResource /index.html
+                </Directory>
+            </VirtualHost>
+            EOF
+            rm -f /etc/httpd/conf.d/welcome.conf
+
+            mkdir -p /app/backend
+            git clone https://github.com/Arinaghaee/mental-health-backend.git /app/backend
+            cd /app/backend
+
+            sed -i "s/type: 'mssql'/type: 'mysql'/g" src/app.module.ts
+            npm install --no-audit --no-fund --prefer-offline
+            npm install mysql2
+            npm run build
+            
+            cat <<EOF > .env
+            JWT_SECRET=SecretKey123
+            DB_TYPE=mysql
+            DB_HOST=${DBEndpoint}
+            DB_PORT=3306
+            DB_USERNAME=admin
+            DB_PASSWORD=SecurePassword123
+            DB_DATABASE=mydb
+            PORT=3000
+            EOF
+
+            npm install -g pm2
+            pm2 start dist/main.js --name "nest-backend"
+            pm2 save
+
+            mkdir -p /tmp/frontend
+            git clone https://github.com/Arinaghaee/mental-health-frontend.git /tmp/frontend
+            cd /tmp/frontend
+            
+            export NODE_OPTIONS="--max-old-space-size=2048"
+            npm install --no-audit --no-fund --prefer-offline
+            npm run build
+
+            cp -r dist/* /var/www/html/ 2>/dev/null || cp -r build/* /var/www/html/
+            chown -R apache:apache /var/www/html
+            
+            setsebool -P httpd_can_network_connect 1
+            systemctl restart httpd
+          - { DBEndpoint: !GetAtt MyRDSInstance.Endpoint.Address }
+
+  # --- ALB ---
+  MyALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Subnets: [!Ref PubSub1, !Ref PubSub2]
+      SecurityGroups: [!Ref ALBSG]
+
+  MyTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref MyVPC
+      Port: 80
+      Protocol: HTTP
+      Targets: [{Id: !Ref MyAppServer}]
+      HealthCheckPath: /
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref MyTG}]
+      LoadBalancerArn: !Ref MyALB
+      Port: 80
+      Protocol: HTTP
+
+  # --- CloudWatch Monitoring ---
+  CPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Alarm if CPU exceeds 80% for 5 minutes"
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref MyAppServer
+
+Outputs:
+  WebsiteURL:
+    Value: !GetAtt MyALB.DNSName
